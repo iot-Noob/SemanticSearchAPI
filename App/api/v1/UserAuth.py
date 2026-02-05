@@ -134,7 +134,7 @@ async def signup(
                 detail="Password must be at least 8 characters with uppercase, lowercase, digit, and special character"
             )
         
-        user_dict["password_hash"] = get_password_hash(user_dict["password"])
+        user_dict["password_hash"] = await get_password_hash(user_dict["password"])
         del user_dict["password"]  # Remove plain password
         
         # Set default values

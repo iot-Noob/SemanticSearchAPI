@@ -22,7 +22,7 @@ async def get_pdf(  updf:PDFDatasheetUploadService=Depends(PDFDatasheetUploadSer
         if not file.filename.lower().endswith('.pdf'):
             raise HTTPException(400, "Only .pdf files allowed")
         cuid=token["id"]
-        res=updf.upload_and_process_pdf(file,cuid )
+        res=await updf.upload_and_process_pdf(file,cuid )
         return res
       
         

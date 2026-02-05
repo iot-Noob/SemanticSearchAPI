@@ -1,10 +1,11 @@
-
 import os
 import hashlib
 import traceback
+import asyncio
+import aiofiles
+from concurrent.futures import ProcessPoolExecutor
 from typing import List, Dict, Any, Optional
 from datetime import datetime
-import shutil
 import re
 import fitz  # PyMuPDF
 import numpy as np
@@ -12,27 +13,31 @@ import chromadb
 from chromadb.utils import embedding_functions
 from fastapi import UploadFile, HTTPException
 from App.core.settings import settings
+
+# Process pool for CPU-intensive operations
+_pdf_process_pool = ProcessPoolExecutor(max_workers=4)
+
+
 class PDFDatasheetUploadService:
     """
-    Service class for uploading and processing PDF datasheets to existing ChromaDB
+    Async service class for uploading and processing PDF datasheets to existing ChromaDB
     """
     
-    def __init__(
-        self,
-  
-    ):
-        """
-        Initialize the upload service
-        
-        Args:
-            chroma_db_path: Path to existing ChromaDB
-            collection_name: Collection name in ChromaDB
-            embedding_model: Embedding model to use
-            temp_upload_dir: Temporary directory for file uploads
-        """
-        self.chroma_db_path =settings.CHROMADB_PATH
-        self.collection_name =settings.COLLECTION_NAME
-        self.embedding_model =settings.HUGGINGFACE_MODEL
+    _instance = None
+    
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._initialized = False
+        return cls._instance
+    
+    def __init__(self):
+        if self._initialized:
+            return
+            
+        self.chroma_db_path = settings.CHROMADB_PATH
+        self.collection_name = settings.COLLECTION_NAME
+        self.embedding_model = settings.HUGGINGFACE_MODEL
         self.temp_upload_dir = settings.PDF_DIR
         
         # Ensure directories exist
@@ -51,6 +56,8 @@ class PDFDatasheetUploadService:
         print(f"   ChromaDB Path: {self.chroma_db_path}")
         print(f"   Collection: {self.collection_name}")
         print(f"   Embedding Model: {self.embedding_model}")
+        
+        self._initialized = True
     
     def _initialize_chromadb(self):
         """Initialize ChromaDB connection"""
@@ -113,7 +120,7 @@ class PDFDatasheetUploadService:
             'warning': re.compile(r'WARNING\s*[.:]|CAUTION\s*[.:]', re.IGNORECASE)
         }
     
-    def upload_and_process_pdf(
+    async def upload_and_process_pdf(
         self,
         upload_file: UploadFile,
         user_id: Optional[str] = None,
@@ -121,7 +128,7 @@ class PDFDatasheetUploadService:
         additional_metadata: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Main method to upload and process a PDF datasheet
+        Async method to upload and process a PDF datasheet
         
         Args:
             upload_file: FastAPI UploadFile object
@@ -148,21 +155,32 @@ class PDFDatasheetUploadService:
         temp_filepath = os.path.join(self.temp_upload_dir, temp_filename)
         
         try:
-            # Step 1: Save uploaded file temporarily
+            # Step 1: Save uploaded file asynchronously
             print(f"📥 Saving uploaded file: {upload_file.filename}")
-            with open(temp_filepath, "wb") as buffer:
-                shutil.copyfileobj(upload_file.file, buffer)
+            async with aiofiles.open(temp_filepath, "wb") as buffer:
+                content = await upload_file.read()
+                await buffer.write(content)
             
             file_size = os.path.getsize(temp_filepath)
             print(f"   File size: {file_size / 1024 / 1024:.2f} MB")
             
-            # Step 2: Process PDF content
+            # Step 2: Process PDF content in process pool (CPU-intensive)
             print(f"🔧 Processing PDF content...")
-            content = self._extract_pdf_content(temp_filepath)
+            loop = asyncio.get_event_loop()
+            content = await loop.run_in_executor(
+                _pdf_process_pool,
+                self._extract_pdf_content,
+                temp_filepath
+            )
             
-            # Step 3: Create embedding chunks
+            # Step 3: Create embedding chunks (CPU-intensive)
             print(f"🧩 Creating embedding chunks...")
-            chunks = self._create_embedding_chunks(content, upload_file.filename)
+            chunks = await loop.run_in_executor(
+                _pdf_process_pool,
+                self._create_embedding_chunks,
+                content,
+                upload_file.filename
+            )
             
             if not chunks:
                 raise HTTPException(
@@ -234,9 +252,7 @@ class PDFDatasheetUploadService:
                     pass
     
     def _extract_pdf_content(self, pdf_path: str) -> Dict[str, Any]:
-        """
-        Extract content from PDF using PyMuPDF
-        """
+        """Extract content from PDF using PyMuPDF (runs in process pool)"""
         print(f"📄 Extracting content from: {os.path.basename(pdf_path)}")
         
         try:
@@ -499,225 +515,106 @@ class PDFDatasheetUploadService:
         except:
             return False
     
-    def _create_embedding_chunks(
-        self, 
-        content: Dict[str, Any], 
-        datasheet_name: str,
-        max_chunk_size: int = 800
-    ) -> List[Dict[str, Any]]:
-        """Create chunks for embedding"""
+    def _create_embedding_chunks(self, content: Dict[str, Any], filename: str) -> List[Dict[str, Any]]:
+        """Create chunks for embedding from extracted content"""
         chunks = []
-        chunk_counter = 0
+        datasheet_name = content['metadata']['datasheet_name']
+        datasheet_id = content['metadata']['datasheet_id']
         
-        datasheet_id = hashlib.md5(datasheet_name.encode()).hexdigest()[:8]
-        
-        # Process text blocks
-        for page_data in content['pages']:
-            for block in page_data['text_blocks']:
-                chunk = self._create_text_chunk(block, chunk_counter, datasheet_name, datasheet_id)
-                if chunk:
-                    chunks.append(chunk)
-                    chunk_counter += 1
+        # Create chunks from each page
+        for page in content['pages']:
+            page_num = page['page_number']
             
-            # Process tables
-            for table in page_data['tables']:
-                chunk = self._create_table_chunk(table, chunk_counter, datasheet_name, datasheet_id)
-                if chunk:
+            # Combine all text blocks into content
+            page_text_parts = []
+            
+            # Add headings
+            for block in page['text_blocks']:
+                if block['type'] == 'heading':
+                    page_text_parts.append(f"[HEADING] {block['text']}")
+                else:
+                    page_text_parts.append(block['text'])
+            
+            if page_text_parts:
+                # Create larger chunks with overlap
+                full_text = " ".join(page_text_parts)
+                text_chunks = self._split_text_into_chunks(full_text, 1000, 200)
+                
+                for i, chunk_text in enumerate(text_chunks):
+                    chunk_id = f"{datasheet_id}_p{page_num}_c{i}"
+                    
+                    # Get relevant metadata for this page
+                    page_params = [p for p in content['parameters'] if p['page'] == page_num]
+                    page_pins = [p for p in content['pins'] if p['page'] == page_num]
+                    
+                    chunk = {
+                        'id': chunk_id,
+                        'text': chunk_text,
+                        'datasheet_name': datasheet_name,
+                        'datasheet_id': datasheet_id,
+                        'page': page_num,
+                        'chunk_index': i,
+                        'total_chunks': len(text_chunks),
+                        'parameters': page_params[:5],  # Limit to 5 parameters
+                        'pins': page_pins[:10]  # Limit to 10 pins
+                    }
                     chunks.append(chunk)
-                    chunk_counter += 1
         
-        # Create summary chunks
-        if content['parameters']:
-            chunk = self._create_parameters_summary(content['parameters'], chunk_counter, datasheet_name, datasheet_id)
-            if chunk:
-                chunks.append(chunk)
-                chunk_counter += 1
+        # Add table chunks
+        for table in content['tables']:
+            table_text = self._table_to_text(table['data'])
+            if table_text:
+                table_id = f"{datasheet_id}_t{table['page']}_{hash(table_text) % 1000}"
+                chunks.append({
+                    'id': table_id,
+                    'text': f"[TABLE] {table_text}",
+                    'datasheet_name': datasheet_name,
+                    'datasheet_id': datasheet_id,
+                    'page': table['page'],
+                    'content_type': 'table',
+                    'table_data': str(table['data'][:10])  # First 10 rows
+                })
         
-        if content['pins']:
-            chunk = self._create_pins_summary(content['pins'], chunk_counter, datasheet_name, datasheet_id)
-            if chunk:
-                chunks.append(chunk)
-                chunk_counter += 1
-        
-        print(f"✅ Created {len(chunks)} chunks for {datasheet_name}")
         return chunks
     
-    def _create_text_chunk(self, block: Dict[str, Any], chunk_id: int, 
-                          datasheet_name: str, datasheet_id: str) -> Optional[Dict[str, Any]]:
-        """Create chunk from text block"""
-        try:
-            text = block['text']
+    def _split_text_into_chunks(self, text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
+        """Split text into overlapping chunks"""
+        if len(text) <= chunk_size:
+            return [text] if text.strip() else []
+        
+        chunks = []
+        start = 0
+        
+        while start < len(text):
+            end = start + chunk_size
+            chunk = text[start:end]
             
-            if len(text) < 20:
-                return None
+            # Don't split in middle of sentence if possible
+            if end < len(text) and chunk[-1] not in '.!?\n':
+                last_period = chunk.rfind('.')
+                last_newline = chunk.rfind('\n')
+                split_point = max(last_period, last_newline)
+                if split_point > chunk_size * 0.5:
+                    chunk = chunk[:split_point + 1]
+                    end = start + split_point + 1
             
-            # Context prefix
-            context_map = {
-                'heading': "[HEADING] ",
-                'table_reference': "[TABLE REF] ",
-                'figure_reference': "[FIGURE REF] ",
-                'register': "[REGISTER] ",
-                'pin_info': "[PIN INFO] ",
-                'warning': "[WARNING] ",
-                'note': "[NOTE] ",
-                'text': "[TEXT] "
-            }
-            
-            prefix = context_map.get(block['type'], "[TEXT] ")
-            enhanced_text = f"{prefix}Datasheet: {datasheet_name} | Page {block['page']}: {text}"
-            
-            metadata = {
-                'datasheet_name': datasheet_name,
-                'datasheet_id': datasheet_id,
-                'page': block['page'],
-                'content_type': block['type'],
-                'chunk_id': f"{datasheet_id}_{chunk_id}",
-                'is_heading': block['type'] == 'heading',
-                'is_technical': block['type'] in ['register', 'pin_info', 'warning', 'note'],
-                'import_time': datetime.now().isoformat()
-            }
-            
-            if block.get('is_bold'):
-                metadata['is_bold'] = True
-            
-            unique_id = hashlib.md5(f"{datasheet_id}_{enhanced_text}_{chunk_id}".encode()).hexdigest()
-            
-            return {
-                'id': unique_id,
-                'text': enhanced_text,
-                'metadata': metadata
-            }
-        except:
-            return None
+            chunks.append(chunk.strip())
+            start = end - overlap
+        
+        return [c for c in chunks if c.strip()]
     
-    def _create_table_chunk(self, table: Dict[str, Any], chunk_id: int,
-                           datasheet_name: str, datasheet_id: str) -> Optional[Dict[str, Any]]:
-        """Create chunk from table"""
-        try:
-            if 'data' not in table or not table['data']:
-                return None
-            
-            # Convert table to text
-            table_text = self._table_to_readable_text(table['data'])
-            if not table_text:
-                return None
-            
-            enhanced_text = f"[TABLE] Datasheet: {datasheet_name} | Page {table['page']}:\n{table_text}"
-            
-            metadata = {
-                'datasheet_name': datasheet_name,
-                'datasheet_id': datasheet_id,
-                'page': table['page'],
-                'content_type': 'table',
-                'table_rows': table.get('rows', 0),
-                'table_cols': table.get('cols', 0),
-                'chunk_id': f"{datasheet_id}_table_{chunk_id}",
-                'import_time': datetime.now().isoformat()
-            }
-            
-            unique_id = hashlib.md5(f"{datasheet_id}_{enhanced_text}_{chunk_id}".encode()).hexdigest()
-            
-            return {
-                'id': unique_id,
-                'text': enhanced_text,
-                'metadata': metadata
-            }
-        except:
-            return None
-    
-    def _table_to_readable_text(self, table_data: List[List[str]]) -> str:
-        """Convert table to readable text"""
-        try:
-            if not table_data:
-                return ""
-            
-            col_widths = [0] * max(len(row) for row in table_data)
-            for row in table_data:
-                for i, cell in enumerate(row):
-                    if i < len(col_widths):
-                        col_widths[i] = max(col_widths[i], len(str(cell).strip()))
-            
-            lines = []
-            for i, row in enumerate(table_data):
-                row_parts = []
-                for j, cell in enumerate(row):
-                    if j < len(col_widths):
-                        cell_str = str(cell).strip() if cell else ""
-                        row_parts.append(cell_str.ljust(col_widths[j] + 1))
-                
-                line = " | ".join(row_parts).strip()
-                lines.append(line)
-                
-                if i == 0 and len(table_data) > 1:
-                    separator = "-+-".join(["-" * w for w in col_widths])
-                    lines.append(separator)
-            
-            return "\n".join(lines)
-        except:
+    def _table_to_text(self, table_data: List[List[str]]) -> str:
+        """Convert table to text representation"""
+        if not table_data:
             return ""
-    
-    def _create_parameters_summary(self, parameters: List[Dict], chunk_id: int,
-                                 datasheet_name: str, datasheet_id: str) -> Optional[Dict[str, Any]]:
-        """Create parameters summary chunk"""
-        try:
-            param_text = f"PARAMETERS SUMMARY for {datasheet_name}:\n"
-            for param in parameters[:20]:
-                name = param.get('name', '')
-                value = param.get('value', '')
-                unit = param.get('unit', '')
-                if name and value:
-                    param_text += f"- {name}: {value} {unit}\n"
-            
-            metadata = {
-                'datasheet_name': datasheet_name,
-                'datasheet_id': datasheet_id,
-                'content_type': 'parameters_summary',
-                'parameter_count': len(parameters),
-                'chunk_id': f"{datasheet_id}_params_{chunk_id}",
-                'import_time': datetime.now().isoformat()
-            }
-            
-            unique_id = hashlib.md5(f"{datasheet_id}_{param_text}_{chunk_id}".encode()).hexdigest()
-            
-            return {
-                'id': unique_id,
-                'text': param_text,
-                'metadata': metadata
-            }
-        except:
-            return None
-    
-    def _create_pins_summary(self, pins: List[Dict], chunk_id: int,
-                           datasheet_name: str, datasheet_id: str) -> Optional[Dict[str, Any]]:
-        """Create pins summary chunk"""
-        try:
-            pin_text = f"PIN INFORMATION for {datasheet_name}:\n"
-            seen_pins = set()
-            
-            for pin in pins:
-                pin_ref = pin.get('text', '')
-                if pin_ref and pin_ref not in seen_pins:
-                    pin_text += f"- {pin_ref}\n"
-                    seen_pins.add(pin_ref)
-            
-            metadata = {
-                'datasheet_name': datasheet_name,
-                'datasheet_id': datasheet_id,
-                'content_type': 'pins_summary',
-                'pin_count': len(seen_pins),
-                'chunk_id': f"{datasheet_id}_pins_{chunk_id}",
-                'import_time': datetime.now().isoformat()
-            }
-            
-            unique_id = hashlib.md5(f"{datasheet_id}_{pin_text}_{chunk_id}".encode()).hexdigest()
-            
-            return {
-                'id': unique_id,
-                'text': pin_text,
-                'metadata': metadata
-            }
-        except:
-            return None
+        
+        text_parts = []
+        for row in table_data[:15]:  # Limit to 15 rows
+            row_text = " | ".join([str(cell).strip() for cell in row if cell])
+            if row_text:
+                text_parts.append(row_text)
+        
+        return "\n".join(text_parts)
     
     def _enrich_chunks_with_metadata(
         self,
@@ -727,28 +624,24 @@ class PDFDatasheetUploadService:
         tags: Optional[List[str]],
         additional_metadata: Optional[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Add user metadata to chunks"""
-        enriched_chunks = []
+        """Add metadata to chunks"""
+        enriched = []
         
         for chunk in chunks:
             enriched_chunk = chunk.copy()
-            metadata = enriched_chunk['metadata'].copy()
             
             # Add user metadata
-            metadata['uploaded_by'] = user_id or 'anonymous'
-            metadata['upload_timestamp'] = datetime.now().isoformat()
-            metadata['original_filename'] = filename
+            enriched_chunk['uploaded_by'] = user_id
+            enriched_chunk['tags'] = tags or []
+            enriched_chunk['upload_timestamp'] = datetime.now().isoformat()
             
-            if tags:
-                metadata['user_tags'] = tags
-            
+            # Add additional metadata if provided
             if additional_metadata:
-                metadata['additional_metadata'] = additional_metadata
+                enriched_chunk.update(additional_metadata)
             
-            enriched_chunk['metadata'] = metadata
-            enriched_chunks.append(enriched_chunk)
+            enriched.append(enriched_chunk)
         
-        return enriched_chunks
+        return enriched
     
     def _store_chunks_in_chromadb(self, chunks: List[Dict[str, Any]]) -> int:
         """Store chunks in ChromaDB"""
@@ -756,135 +649,63 @@ class PDFDatasheetUploadService:
             return 0
         
         try:
-            # Prepare data
+            # Prepare data for ChromaDB
             ids = [chunk['id'] for chunk in chunks]
             documents = [chunk['text'] for chunk in chunks]
-            metadatas = [chunk['metadata'] for chunk in chunks]
+            metadatas = []
             
-            # Store in batches
-            batch_size = 50
-            total_stored = 0
-            failed_chunks = 0
-            
-            for i in range(0, len(ids), batch_size):
-                end_idx = min(i + batch_size, len(ids))
+            for chunk in chunks:
+                metadata = {
+                    'datasheet_name': chunk.get('datasheet_name', 'Unknown'),
+                    'datasheet_id': chunk.get('datasheet_id', 'Unknown'),
+                    'page': chunk.get('page', 0),
+                    'chunk_index': chunk.get('chunk_index', 0),
+                    'total_chunks': chunk.get('total_chunks', len(chunks)),
+                    'uploaded_by': chunk.get('uploaded_by', 'Unknown'),
+                    'tags': str(chunk.get('tags', [])),
+                    'upload_timestamp': chunk.get('upload_timestamp', datetime.now().isoformat()),
+                    'content_type': chunk.get('content_type', 'text')
+                }
                 
-                batch_ids = ids[i:end_idx]
-                batch_docs = documents[i:end_idx]
-                batch_meta = metadatas[i:end_idx]
+                # Add parameters if present
+                if 'parameters' in chunk:
+                    metadata['parameters'] = str(chunk['parameters'][:5])
                 
-                try:
-                    self.collection.add(
-                        ids=batch_ids,
-                        documents=batch_docs,
-                        metadatas=batch_meta
-                    )
-                    stored = len(batch_ids)
-                    total_stored += stored
-                    print(f"📦 Stored batch {i//batch_size + 1}: {stored} documents")
-                except Exception as e:
-                    print(f"⚠️ Batch error: {e}")
-                    # Try individually
-                    for j in range(len(batch_ids)):
-                        try:
-                            self.collection.add(
-                                ids=[batch_ids[j]],
-                                documents=[batch_docs[j]],
-                                metadatas=[batch_meta[j]]
-                            )
-                            total_stored += 1
-                        except Exception as e2:
-                            print(f"   Failed to store chunk {j}: {e2}")
-                            failed_chunks += 1
+                # Add pins if present
+                if 'pins' in chunk:
+                    metadata['pins'] = str(chunk['pins'][:10])
+                
+                metadatas.append(metadata)
             
-            if failed_chunks > 0:
-                print(f"⚠️ Failed to store {failed_chunks} chunks")
+            # Add to collection
+            self.collection.add(
+                ids=ids,
+                documents=documents,
+                metadatas=metadatas
+            )
             
-            print(f"✅ Total stored: {total_stored}/{len(chunks)}")
-            return total_stored
+            print(f"✅ Stored {len(chunks)} chunks in ChromaDB")
+            return len(chunks)
             
         except Exception as e:
-            print(f"❌ ChromaDB storage error: {e}")
-            raise Exception(f"Failed to store in ChromaDB: {str(e)}")
+            print(f"❌ Error storing in ChromaDB: {e}")
+            raise Exception(f"Failed to store chunks in ChromaDB: {str(e)}")
     
     def _list_datasheets(self) -> List[str]:
-        """List all datasheets in collection"""
+        """List all unique datasheets in the collection"""
         try:
-            all_metadatas = self.collection.get(include=['metadatas'])['metadatas']
-            datasheet_names = set()
+            # Get all documents and extract unique datasheet names
+            result = self.collection.get(include=['metadatas'])
             
-            for meta in all_metadatas:
-                if 'datasheet_name' in meta:
-                    datasheet_names.add(meta['datasheet_name'])
+            datasheets = set()
+            for metadata in result.get('metadatas', []):
+                if metadata and 'datasheet_name' in metadata:
+                    datasheets.add(metadata['datasheet_name'])
             
-            return sorted(list(datasheet_names))
-        except:
+            return list(datasheets)
+        except Exception as e:
+            print(f"❌ Error listing datasheets: {e}")
             return []
-    
-    def check_datasheet_exists(self, filename: str) -> bool:
-        """Check if datasheet already exists"""
-        datasheets = self._list_datasheets()
-        return filename in datasheets
-    
-    def get_collection_stats(self) -> Dict[str, Any]:
-        """Get collection statistics"""
-        try:
-            total_docs = self.collection.count()
-            datasheets = self._list_datasheets()
-            
-            return {
-                'collection_name': self.collection_name,
-                'total_documents': total_docs,
-                'total_datasheets': len(datasheets),
-                'datasheets': datasheets[:50],  # First 50
-                'embedding_model': self.embedding_model,
-                'chroma_db_path': self.chroma_db_path,
-                'status': 'healthy'
-            }
-        except Exception as e:
-            return {
-                'status': 'error',
-                'error': str(e)
-            }
-    
-    def cleanup_temp_files(self, older_than_hours: int = 24) -> Dict[str, Any]:
-        """Clean up temporary files"""
-        try:
-            deleted_files = []
-            deleted_size = 0
-            
-            if not os.path.exists(self.temp_upload_dir):
-                return {
-                    'deleted_files': 0,
-                    'deleted_size_mb': 0,
-                    'message': 'Temp directory does not exist'
-                }
-            
-            cutoff_time = datetime.now().timestamp() - (older_than_hours * 3600)
-            
-            for filename in os.listdir(self.temp_upload_dir):
-                filepath = os.path.join(self.temp_upload_dir, filename)
-                
-                if os.path.isfile(filepath):
-                    file_mtime = os.path.getmtime(filepath)
-                    
-                    if file_mtime < cutoff_time:
-                        try:
-                            file_size = os.path.getsize(filepath)
-                            os.remove(filepath)
-                            deleted_files.append(filename)
-                            deleted_size += file_size
-                        except Exception as e:
-                            print(f"❌ Failed to delete {filename}: {e}")
-            
-            return {
-                'deleted_files': len(deleted_files),
-                'deleted_size_mb': round(deleted_size / (1024 * 1024), 2),
-                'files': deleted_files[:20],
-                'message': f'Cleaned up files older than {older_than_hours} hours'
-            }
-            
-        except Exception as e:
-            raise Exception(f"Cleanup failed: {str(e)}")
-        
-upload_pdfs=PDFDatasheetUploadService()
+
+# Export for backward compatibility
+upload_pdfs = PDFDatasheetUploadService

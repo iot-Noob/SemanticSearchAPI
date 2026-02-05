@@ -29,10 +29,21 @@ oauth2_scheme =HTTPBearer()
 
 # ========== PASSWORD FUNCTIONS ==========
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify password using Argon2"""
+# Thread pool for CPU-intensive password operations
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+_password_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="password_hash")
+
+async def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """Verify password using Argon2 (async to avoid blocking)"""
     try:
-        return pwd_context.verify(hash=hashed_password, password=plain_password)
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(
+            _password_executor,
+            pwd_context.verify,
+            hashed_password,
+            plain_password
+        )
     except argon2_exceptions.VerifyMismatchError:
         return False
     except Exception as e:
@@ -42,9 +53,14 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
             detail="Password verification failed"
         )
 
-def get_password_hash(password: str) -> str:
-    """Hash password using Argon2"""
-    return pwd_context.hash(password=password)
+async def get_password_hash(password: str) -> str:
+    """Hash password using Argon2 (async to avoid blocking)"""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(
+        _password_executor,
+        pwd_context.hash,
+        password
+    )
 
 # ========== TOKEN FUNCTIONS ==========
 
@@ -264,8 +280,8 @@ async def authenticate_user(
             logger.debug(f"Authentication failed: user not found - {uname}")
             return None
         
-        # Verify password
-        if not verify_password(password, user.password_hash):
+        # Verify password (now async)
+        if not await verify_password(password, user.password_hash):
             logger.debug(f"Authentication failed: wrong password - {uname}")
             return None
         

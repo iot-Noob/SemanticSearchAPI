@@ -46,9 +46,18 @@ class FastAPIChromaClient:
             logger.warning(f"ChromaDB directory not found at: {self.persist_directory}")
             os.makedirs(self.persist_directory, exist_ok=True)
         
-        # Thread pool
-        self.max_workers = 4
-        self._thread_pool = ThreadPoolExecutor(max_workers=self.max_workers)
+        # Thread pool - Increased for better concurrency
+        cpu_count = os.cpu_count() or 4
+        self.max_workers = min(32, cpu_count * 4)  # Scale with CPU cores, max 32
+        self._thread_pool = ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="chroma_worker"
+        )
+        
+        # Semaphore for backpressure control (prevent overwhelming the pool)
+        self._semaphore = asyncio.Semaphore(self.max_workers * 2)
+        
+        logger.info(f"🔧 ChromaDB thread pool: {self.max_workers} workers")
         
         # Content cleaning
         self.clean_prefixes = [
@@ -101,12 +110,13 @@ class FastAPIChromaClient:
             raise
     
     async def _run_in_thread(self, func, *args, **kwargs):
-        """Run in thread pool"""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            self._thread_pool,
-            lambda: func(*args, **kwargs)
-        )
+        """Run in thread pool with semaphore for backpressure control"""
+        async with self._semaphore:  # Limit concurrent operations
+            loop = asyncio.get_event_loop()
+            return await loop.run_in_executor(
+                self._thread_pool,
+                lambda: func(*args, **kwargs)
+            )
     
     async def health_check(self) -> Dict[str, Any]:
         """Health check"""
