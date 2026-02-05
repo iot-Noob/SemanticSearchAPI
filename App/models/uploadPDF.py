@@ -3,7 +3,7 @@ import hashlib
 import traceback
 import asyncio
 import aiofiles
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 import re
@@ -14,8 +14,8 @@ from chromadb.utils import embedding_functions
 from fastapi import UploadFile, HTTPException
 from App.core.settings import settings
 
-# Process pool for CPU-intensive operations
-_pdf_process_pool = ProcessPoolExecutor(max_workers=4)
+# Thread pool for CPU-intensive operations (using ThreadPoolExecutor for PyMuPDF compatibility)
+_pdf_process_pool = ThreadPoolExecutor(max_workers=4)
 
 
 class PDFDatasheetUploadService:

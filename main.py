@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from App.core.LoggingInit import get_core_logger
 from App.core.Connector import get_db
 from App.repository.chroma_client import FastAPIChromaClient
+from sqlalchemy import text
 from datetime import datetime, timezone
 import asyncio
 import time
@@ -78,7 +79,7 @@ async def check_database_health() -> bool:
     """Check database health with circuit breaker protection"""
     try:
         async for db in get_db():
-            await db.execute("SELECT 1")
+            await db.execute(text("SELECT 1"))
             return True
     except Exception as e:
         logger.error(f"Database health check failed: {e}")
