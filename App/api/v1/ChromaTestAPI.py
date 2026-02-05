@@ -23,7 +23,7 @@ chroma_test_router=APIRouter(prefix="/chroma_tests",tags=["chroma_test"])
 @chroma_test_router.post("/query")
 async def get_query(data:ChromaQuery,cc=Depends(get_chroma_client),token: Dict[str, Any]=Depends(get_current_user)):
     try:
-        res=await cc.direct_query(data.query,data.res)
+        res=await cc.query(data.query,data.res)
         return res
         pass
     except Exception:
