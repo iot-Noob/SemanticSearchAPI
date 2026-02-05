@@ -35,7 +35,7 @@ A powerful FastAPI-based semantic search engine that uses RAG (Retrieval-Augment
 ### 1. Clone the Repository
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/iot-Noob/SemanticSearchAPI
 cd SemanticSearchAPI
 ```
 
@@ -610,7 +610,7 @@ Private project - All rights reserved.
 
 ## 📞 Support
 
-For questions or issues, please contact the development team or talhakhalid2018@gmail.com. 
+For questions or issues, please contact the development team.
 
 ---
 
