@@ -610,7 +610,7 @@ Private project - All rights reserved.
 
 ## 📞 Support
 
-For questions or issues, please contact the development team.
+For questions or issues, please contact the development team or talhakhalid2018@gmail.com. 
 
 ---
 
